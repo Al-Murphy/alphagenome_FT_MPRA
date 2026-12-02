@@ -158,7 +158,9 @@ def _run_main(monkeypatch, tmp_path, model, extra):
     monkeypatch.setattr(sys, "argv", ["x", "--input", str(tsv), "--output_dir", str(out),
                                       "--standardize_length", "2048", "--batch_size", "2", *extra])
     zs.main()
-    return pd.read_csv(out / "predictions.csv"), pd.read_csv(out / "metrics_summary.csv")
+    (pred,) = out.glob("predictions_*.csv")
+    (metrics,) = out.glob("metrics_summary_*.csv")
+    return pd.read_csv(pred), pd.read_csv(metrics)
 
 
 def test_main_two_rows_default_config_not_all_nan(monkeypatch, tmp_path):
@@ -275,3 +277,117 @@ def test_main_rejects_max_shift_larger_than_padding(monkeypatch, tmp_path):
     with pytest.raises(SystemExit):
         _run_main(monkeypatch, tmp_path, _DummyModel(),
                   ["--use_position_shift", "--max_shift", "5000"])
+
+
+# ---- review follow-ups ------------------------------------------------------
+
+
+def test_auto_window_mean_removes_length_confound():
+    """Same per-base signal, different construct lengths -> same auto-window score."""
+    short = "N" * 1000 + "A" * 48 + "N" * 1000
+    long_ = "N" * 976 + "A" * 96 + "N" * 976
+    m = _DummyModel()
+    summed = _batch(m, [short, long_], pooling="center_window", window_bps=[48, 96])
+    meaned = _batch(m, [short, long_], pooling="center_window", window_bps=[48, 96],
+                    window_reduce="mean")
+    assert summed[1]["DNASE"] == pytest.approx(2 * summed[0]["DNASE"])  # the confound
+    assert meaned[0]["DNASE"] == pytest.approx(meaned[1]["DNASE"]) == pytest.approx(1.5)
+
+
+def test_pool_track_rejects_unknown_window_reduce():
+    with pytest.raises(ValueError, match="window_reduce"):
+        zs.pool_track(np.ones((10, 1)), pooling="center_window", center_window_bp=4,
+                      window_reduce="median")
+
+
+def test_main_auto_window_is_length_independent(monkeypatch, tmp_path):
+    # Inserts of 200 and 400 bp of A: identical per-base signal, so the auto
+    # (mean) window must give the same score for both.
+    tsv = tmp_path / "in.tsv"
+    pd.DataFrame({"sequence": ["A" * 200, "A" * 400], "score": [1.0, 2.0]}).to_csv(
+        tsv, sep="\t", index=False)
+    out = tmp_path / "out"
+    monkeypatch.setattr(zs, "load_model", lambda *a, **k: _DummyModel())
+    monkeypatch.setattr(sys, "argv", ["x", "--input", str(tsv), "--output_dir", str(out),
+                                      "--standardize_length", "2048", "--output_types",
+                                      "DNASE", "--center_window_bp", "0"])
+    zs.main()
+    (pred,) = out.glob("predictions_*.csv")
+    vals = pd.read_csv(pred)["DNASE"].tolist()
+    assert vals == pytest.approx([1.5, 1.5])
+
+
+def test_missing_input_fails_before_model_load(monkeypatch, tmp_path):
+    def _boom(*a, **k):
+        raise AssertionError("model loaded before --input was checked")
+
+    monkeypatch.setattr(zs, "load_model", _boom)
+    for argv in (["x"], ["x", "--input", str(tmp_path / "nope.tsv")]):
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit):
+            zs.main()
+
+
+def test_device_choices_exclude_none(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["x", "--help"])
+    with pytest.raises(SystemExit):
+        zs.main()
+    out = capsys.readouterr().out
+    assert "{cpu,gpu,tpu}" in out and "None,cpu" not in out
+
+
+def test_default_standardize_length_is_16384_and_short_lengths_warn(monkeypatch, tmp_path, capsys):
+    m = _DummyModel()
+    monkeypatch.setattr(sys, "argv", ["x"])
+    tsv = tmp_path / "in.tsv"
+    pd.DataFrame({"sequence": ["ACGT" * 50, "TTGCA" * 40], "score": [1.0, 2.0]}).to_csv(
+        tsv, sep="\t", index=False)
+    monkeypatch.setattr(zs, "load_model", lambda *a, **k: m)
+    monkeypatch.setattr(sys, "argv", ["x", "--input", str(tsv), "--output_types", "DNASE",
+                                      "--output_dir", str(tmp_path / "o")])
+    zs.main()
+    assert m.calls[0][0].shape[1] == 16384
+    assert "WARNING: --standardize_length" not in capsys.readouterr().err
+    _run_main(monkeypatch, tmp_path / "short", _DummyModel(), ["--output_types", "DNASE"])
+    assert "WARNING: --standardize_length 2048" in capsys.readouterr().err
+
+
+def test_runs_with_different_settings_do_not_overwrite(monkeypatch, tmp_path):
+    tsv = tmp_path / "in.tsv"
+    pd.DataFrame({"sequence": ["ACGT" * 50, "TTGCA" * 40], "score": [1.0, 2.0]}).to_csv(
+        tsv, sep="\t", index=False)
+    out = tmp_path / "out"
+    monkeypatch.setattr(zs, "load_model", lambda *a, **k: _DummyModel())
+    for extra in ([], ["--reverse_complement_avg"], ["--center_window_bp", "0"],
+                  ["--promoter", "GGGG"]):
+        monkeypatch.setattr(sys, "argv", ["x", "--input", str(tsv), "--output_dir", str(out),
+                                          "--standardize_length", "2048",
+                                          "--output_types", "DNASE", *extra])
+        zs.main()
+    assert len(list(out.glob("predictions_*.csv"))) == 4
+    assert len(list(out.glob("metrics_summary_*.csv"))) == 4
+    assert len(list(out.glob("run_config_*.json"))) == 4
+
+
+def test_run_name_overrides_tag(monkeypatch, tmp_path):
+    _run_main(monkeypatch, tmp_path, _DummyModel(),
+              ["--output_types", "DNASE", "--run_name", "my run:1"])
+    assert (tmp_path / "out" / "predictions_my-run-1.csv").exists()
+
+
+def test_save_plot_uses_log1p_values(monkeypatch, tmp_path):
+    pytest.importorskip("matplotlib")
+    import matplotlib.axes
+
+    seen = {}
+    orig = matplotlib.axes.Axes.scatter
+
+    def _spy(self, x, y, *a, **k):
+        seen["x"], seen["y"] = np.asarray(x), np.asarray(y)
+        return orig(self, x, y, *a, **k)
+
+    monkeypatch.setattr(matplotlib.axes.Axes, "scatter", _spy)
+    preds, _ = _run_main(monkeypatch, tmp_path, _DummyModel(),
+                         ["--output_types", "DNASE", "--save_plot"])
+    np.testing.assert_allclose(seen["x"], np.log1p(preds["DNASE"].values), rtol=1e-6)
+    assert list((tmp_path / "out").glob("best_DNASE_scatter_*.png"))

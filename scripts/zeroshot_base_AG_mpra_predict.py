@@ -21,9 +21,11 @@ WHAT THIS SCRIPT DOES
    the pooling used by the fine-tuned `MPRAHead`/`MPRAOracle` classes in
    `alphagenome_ft_mpra`.
 6. Correlates the pooled zero-shot prediction against your experimental score
-   (Pearson r, Spearman rho) for every (output_type, ontology) combination you
-   asked for, so you can see which readout is the best zero-shot proxy for
-   your assay.
+   (Pearson r, Spearman rho), one row per output type, so you can see which
+   readout is the best zero-shot proxy for your assay. NOTE: all
+   --ontology_curie values are pooled into ONE averaged track set -- passing
+   two cell types returns their average, not a per-cell-type comparison. To
+   compare cell types, run the script once per CURIE.
 7. Saves per-sequence predictions + a ranked summary table, and (optionally)
    a scatter plot of the best-performing combination.
 
@@ -52,14 +54,14 @@ USAGE EXAMPLES
         --ontology_curie EFO:0002067 \\
         --pooling center_window --center_window_bp 501
 
-# 4. If, for example, your 600bp inserts need a fixed downstream minimal-promoter +
-#    barcode appended to mimic your real reporter vector before scoring
-#    (like LentiMPRA's `promoter_seq` + `rand_barcode` in
-#    alphagenome_ft_mpra/data.py):
+# 4. If, for example, your inserts need a fixed downstream minimal-promoter
+#    tail appended to mimic your real reporter vector before scoring. For
+#    lentiMPRA that tail is `LENTIMPRA_SUFFIX` in alphagenome_ft_mpra/data.py
+#    (51 bp, no separate barcode); the dataset's `promoter_seq` /
+#    `rand_barcode` fields are only a backwards-compatibility path now:
     python zeroshot_base_AG_mpra_predict.py \\
         --input my_mpra_test_set.tsv \\
-        --promoter TCCATTATATACCCTCTAGTGTCGGTTCACGCAATG \\
-        --barcode AGAGACTGAGGCCAC \\
+        --promoter "$(python -c 'from alphagenome_ft_mpra.data import LENTIMPRA_SUFFIX; print(LENTIMPRA_SUFFIX)')" \\
         --output_types RNA_SEQ
 
 # 5. Quick smoke-test on the first 20 rows only, on CPU:
@@ -69,20 +71,32 @@ USAGE EXAMPLES
 # 6. A STARR-Seq example:
     python zeroshot_base_AG_mpra_predict.py \\
     --input my_mpra_test_set.tsv \\
-            --promoter TCCATTATATACCCTCTAGTGTCGGTTCACGCAATG \\
-            --barcode AGAGACTGAGGCCAC \\
+            --promoter "$(python -c 'from alphagenome_ft_mpra.data import LENTIMPRA_SUFFIX; print(LENTIMPRA_SUFFIX)')" \\
             --left_adapter CCCGTCCGAACTCCGAACCCCAGAACAGAGCAAAGCCTCCTCGGCCTCCCTGTCCCCAGCCTTCCCCG \\
             --output_types RNA_SEQ \\
-            --construct_template "{promoter}{left_adapter}{insert}{right_adapter}{barcode}"
+            --construct_template "{promoter}{left_adapter}{insert}{right_adapter}"
 
 NOTE ON SEQUENCE LENGTH
 ------------------------
 By default this script center-pads every construct with 'N' up to
---standardize_length (4,096 bp; must be a multiple of 2048, 0 disables).
-'N' one-hot encodes to the zero vector (no information). Pooling defaults to
-`--pooling center_window` over the center --center_window_bp (501) bp; pass
-`--center_window_bp 0` to instead use a per-sequence window equal to each
-row's own pre-padding construct length, so padded flanks are never pooled.
+--standardize_length (16,384 bp, AlphaGenome's smallest served length; must
+be a multiple of 2048, 0 disables). Shorter lengths (e.g. 2048, 4096) run --
+the research model does not validate length -- but are off-distribution and
+untested; a warning is printed. 'N' one-hot encodes to the zero vector (no
+information). Pooling defaults to `--pooling center_window`, which SUMS the
+center --center_window_bp (501) bp. Pass `--center_window_bp 0` to instead
+use a per-sequence window equal to each row's own pre-padding construct
+length, so padded flanks are never pooled; that auto window is AVERAGED
+rather than summed, so constructs of different lengths stay comparable
+(a sum would score longer constructs systematically higher).
+
+NOTE ON OUTPUT FILES
+---------------------
+Files in --output_dir are named after the run settings (model version,
+pooling/window, length, ontology, output types, augmentation), e.g.
+predictions_<tag>.csv, metrics_summary_<tag>.csv and run_config_<tag>.json,
+so runs with different settings do not overwrite each other. Pass
+--run_name to choose the tag yourself.
 
 NOTE ON MODEL VERSION (data leakage)
 -------------------------------------
@@ -97,6 +111,9 @@ Reporting both is recommended.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -322,6 +339,7 @@ def pool_track(
     pooling: str,
     center_window_bp: int | None,
     center: int | None = None,
+    window_reduce: str = "sum",
 ) -> float:
     """Pools a (seq_len, n_tracks) prediction array to a single scalar.
 
@@ -345,7 +363,14 @@ def pool_track(
     --standardize_length) should pass the *original*, pre-padding insert
     length here so the window covers just the real sequence and not the
     flanking padding.
+
+    `window_reduce` ('sum' or 'mean') is how `center_window` combines the
+    positions in its window. Use 'mean' when windows differ in size between
+    sequences (e.g. the auto per-sequence window), otherwise a sum scores
+    longer constructs higher purely because they are longer.
     """
+    if window_reduce not in ("sum", "mean"):
+        raise ValueError(f"Unrecognized window_reduce {window_reduce!r}")
     if values.size == 0:
         return float("nan")
 
@@ -370,7 +395,8 @@ def pool_track(
         half = window // 2
         start = max(0, mid - half)
         end = min(seq_len, mid + half + (window % 2))
-        return float(np.sum(per_position[start:end]))
+        reduce = np.mean if window_reduce == "mean" else np.sum
+        return float(reduce(per_position[start:end]))
     raise ValueError(f"Unrecognized pooling {pooling!r}")
 
 
@@ -433,6 +459,7 @@ def predict_batch(
     pooling: str,
     use_reverse_complement: bool = False,
     shifts: list[list[int]] | None = None,
+    window_reduce: str = "sum",
 ) -> list[dict[str, float]]:
     """Runs the base model on a batch of equal-length sequences.
 
@@ -443,7 +470,8 @@ def predict_batch(
     `window_bps[i]` is the center-window size for sequence i (`None` = whole
     array); it is only used when `pooling == 'center_window'`. With
     `use_reverse_complement` the forward and reverse-complement pooled values
-    are averaged.
+    are averaged. `window_reduce` is passed to `pool_track` ('mean' for
+    variable-size windows).
 
     `shifts[i]` lists the position shifts (bp) applied to sequence i; every
     sequence must have the same number of shifts. Pass k holds each sequence's
@@ -510,6 +538,7 @@ def predict_batch(
                         pooling=pooling,
                         center_window_bp=window_bp,
                         center=centers[idx],
+                        window_reduce=window_reduce,
                     )
                 )
 
@@ -558,6 +587,54 @@ def assemble_constructs(
             construct = standardize_length(construct, standardize_length_bp)
         constructs.append(construct)
     return constructs, pre_padding_lengths
+
+
+DEFAULT_CONSTRUCT_TEMPLATE = "{left_adapter}{insert}{right_adapter}{promoter}{barcode}"
+MIN_SERVED_LENGTH = 16384
+
+
+def run_tag(args: argparse.Namespace) -> str:
+    """A filename-safe tag describing the run settings.
+
+    Used to name the output files so runs with different settings written to
+    the same --output_dir don't overwrite each other. --run_name overrides it.
+    """
+    if args.run_name:
+        parts = [args.run_name]
+    else:
+        window = ""
+        if args.pooling == "center_window":
+            window = str(args.center_window_bp) if args.center_window_bp else "auto"
+        parts = [
+            Path(args.input).stem if args.input else "input",
+            "local" if args.source == "local" else args.model_version,
+            args.organism,
+            "-".join(sorted(t.upper() for t in args.output_types)),
+            "+".join(args.ontology_curie) if args.ontology_curie else "ALL",
+            f"{args.pooling}{window}",
+            f"len{args.standardize_length}",
+        ]
+        construct = (
+            args.left_adapter,
+            args.right_adapter,
+            args.promoter,
+            args.barcode,
+            args.construct_template,
+        )
+        if construct != (None, None, None, None, DEFAULT_CONSTRUCT_TEMPLATE):
+            digest = hashlib.sha1(repr(construct).encode()).hexdigest()[:8]
+            parts.append(f"construct{digest}")
+        if args.reverse_complement_avg:
+            parts.append("rc")
+        if args.use_position_shift:
+            parts.append(
+                f"shift{args.max_shift}x{args.n_shift_samples}seed{args.random_seed}"
+            )
+        if not args.log_transform:
+            parts.append("nolog")
+        if args.max_sequences is not None:
+            parts.append(f"n{args.max_sequences}")
+    return re.sub(r"[^A-Za-z0-9._+-]", "-", "_".join(parts))
 
 
 # ---------------------------------------------------------------------------
@@ -616,7 +693,7 @@ def main() -> None:
         "--device",
         type=str,
         default=None,
-        choices=[None, "cpu", "gpu", "tpu"],
+        choices=["cpu", "gpu", "tpu"],
         help="Force a device; default auto-detects GPU/TPU"
         " and falls back to CPU with a warning.",
     )
@@ -641,7 +718,10 @@ def main() -> None:
         help="e.g. EFO:0002067 (K562), EFO:0001187 (HepG2)."
         " If omitted, all tracks of each output type are"
         " averaged together (a generic, cell-type-agnostic"
-        " proxy). Use --list_ontologies to browse options.",
+        " proxy). Several CURIEs are also pooled into ONE"
+        " averaged track set (their average, not a comparison);"
+        " run once per CURIE to compare cell types."
+        " Use --list_ontologies to browse options.",
     )
     parser.add_argument(
         "--list_ontologies",
@@ -659,11 +739,13 @@ def main() -> None:
         "--center_window_bp",
         type=int,
         default=501,
-        help="Used only when --pooling center_window. Default 501"
-        " (AlphaGenome's scoring window). Use 0 for auto: each"
-        " sequence's own pre-padding construct length, so padding"
-        " added by --standardize_length is excluded. 384 is the window"
-        " used by test_cagi5_zero_shot_base.py.",
+        help="Used only when --pooling center_window, which sums the"
+        " window. Default 501 (AlphaGenome's scoring window). Use 0 for"
+        " auto: each sequence's own pre-padding construct length, so"
+        " padding added by --standardize_length is excluded; the auto"
+        " window is averaged instead of summed, so constructs of"
+        " different lengths stay comparable. 384 is the window used by"
+        " test_cagi5_zero_shot_base.py.",
     )
     parser.add_argument(
         "--batch_size", type=int, default=8, help="For making batched predictions"
@@ -672,12 +754,15 @@ def main() -> None:
     parser.add_argument(
         "--standardize_length",
         type=int,
-        default=4096,
+        default=MIN_SERVED_LENGTH,
         help="Center-pads (with 'N') or center-crops every"
         " construct to this many bp before scoring."
-        " Default: 4096. Must be a multiple of 2048 (the model's"
+        " Default: 16384, AlphaGenome's smallest served length."
+        " Must be a multiple of 2048 (the model's"
         " input-length requirement); short MPRA inserts"
         " (a few hundred bp) cannot be fed directly."
+        " Smaller values (2048, 4096, ...) run but are"
+        " off-distribution and untested; a warning is printed."
         " Set to 0 to disable padding entirely (only valid if"
         " every construct already has the same length and that"
         " length is a multiple of 2048). 'N' padding one-hot"
@@ -695,13 +780,14 @@ def main() -> None:
         default=None,
         help="Fixed minimal-promoter sequence placed where"
         " --construct_template puts it (default: after the insert,"
-        " as in the LentiMPRA construct in data.py).",
+        " as in lentiMPRA, whose 51 bp tail is LENTIMPRA_SUFFIX in"
+        " alphagenome_ft_mpra/data.py).",
     )
     parser.add_argument("--barcode", type=str, default=None)
     parser.add_argument(
         "--construct_template",
         type=str,
-        default="{left_adapter}{insert}{right_adapter}{promoter}{barcode}",
+        default=DEFAULT_CONSTRUCT_TEMPLATE,
         help="Format-string controlling MPRA construct layout, using named"
         " placeholders {insert} (required), {left_adapter},"
         " {right_adapter}, {promoter}, {barcode}. Default matches"
@@ -749,10 +835,18 @@ def main() -> None:
     )
     parser.add_argument("--output_dir", type=str, default="./results/zero_shot_mpra")
     parser.add_argument(
+        "--run_name",
+        type=str,
+        default=None,
+        help="Tag for the output file names. Default: built from the run"
+        " settings, so different runs don't overwrite each other.",
+    )
+    parser.add_argument(
         "--save_plot",
         action="store_true",
-        help="Save a scatter plot for the best-performing"
-        " (output_type, metric) combination.",
+        help="Save a scatter plot for the best-performing output type. The"
+        " x axis shows the same values the correlations use"
+        " (log1p-transformed unless --no_log_transform).",
     )
 
     parser.add_argument("--log_transform", action="store_true", default=True)
@@ -807,29 +901,30 @@ def main() -> None:
         list_ontologies(output_types, organism)
         return
 
+    # Check the input before the (slow) model load.
+    if args.input is None:
+        parser.error("--input is required unless --list_ontologies is set.")
+    input_path = Path(args.input)
+    if not input_path.is_file():
+        parser.error(f"--input {args.input} does not exist.")
+
+    if 0 < args.standardize_length < MIN_SERVED_LENGTH:
+        print(
+            f"WARNING: --standardize_length {args.standardize_length} is below"
+            f" AlphaGenome's smallest served length ({MIN_SERVED_LENGTH}). It"
+            " runs, but it is off-distribution and untested at this size.",
+            file=sys.stderr,
+        )
+
     ontology_terms = (
         [ontology.from_curie(c) for c in args.ontology_curie]
         if args.ontology_curie
         else None
     )
 
-    model = load_model(
-        args.source,
-        args.model_version,
-        args.device,
-        local_checkpoint_dir=args.local_checkpoint_dir,
-    )
-
-    if args.ontology_curie:
-        validate_ontology_curies(args.ontology_curie, model, output_types, organism)
-
-    if args.input is None:
-        parser.error("--input is required unless --list_ontologies is set.")
-
     # -------------------------------------------------------------------
     # Load data
     # -------------------------------------------------------------------
-    input_path = Path(args.input)
     sep = "\t" if input_path.suffix.lower() in (".tsv", ".txt") else ","
     df = pd.read_csv(input_path, sep=sep)
     for col in (args.sequence_col, args.score_col):
@@ -884,13 +979,29 @@ def main() -> None:
             )
 
     # -------------------------------------------------------------------
+    # Load model
+    # -------------------------------------------------------------------
+    model = load_model(
+        args.source,
+        args.model_version,
+        args.device,
+        local_checkpoint_dir=args.local_checkpoint_dir,
+    )
+
+    if args.ontology_curie:
+        validate_ontology_curies(args.ontology_curie, model, output_types, organism)
+
+    # -------------------------------------------------------------------
     # Predict
     # -------------------------------------------------------------------
     center_window_desc = (
         f"={args.center_window_bp}bp"
         if args.center_window_bp
-        else "=auto (each sequence's own pre-padding length)"
+        else "=auto (mean over each sequence's own pre-padding length)"
     )
+    # The auto window differs in size between sequences: average it, so the
+    # score is not confounded by construct length.
+    window_reduce = "sum" if args.center_window_bp else "mean"
     print(
         f"\nRunning zero-shot AlphaGenome predictions for output types:"
         f" {[t.name for t in output_types]}"
@@ -930,6 +1041,7 @@ def main() -> None:
             pooling=args.pooling,
             use_reverse_complement=args.reverse_complement_avg,
             shifts=shifts,
+            window_reduce=window_reduce,
         )
         records.extend(batch_preds)
 
@@ -982,12 +1094,19 @@ def main() -> None:
     # -------------------------------------------------------------------
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    pred_path = out_dir / "predictions.csv"
-    metrics_path = out_dir / "metrics_summary.csv"
+    tag = run_tag(args)
+    pred_path = out_dir / f"predictions_{tag}.csv"
+    metrics_path = out_dir / f"metrics_summary_{tag}.csv"
+    config_path = out_dir / f"run_config_{tag}.json"
+    for path in (pred_path, metrics_path, config_path):
+        if path.exists():
+            print(f"WARNING: overwriting {path} (same settings as an earlier run).")
     out_df.to_csv(pred_path, index=False)
     metrics_df.to_csv(metrics_path, index=False)
+    config_path.write_text(json.dumps(vars(args), indent=2, sort_keys=True) + "\n")
     print(f"\nSaved per-sequence predictions to {pred_path}")
     print(f"Saved metrics summary to {metrics_path}")
+    print(f"Saved run settings to {config_path}")
 
     if args.save_plot and len(metrics_df) > 0:
         best = metrics_df.iloc[0]
@@ -998,17 +1117,23 @@ def main() -> None:
             import matplotlib.pyplot as plt
 
             fig, ax = plt.subplots(figsize=(5, 5))
-            x = out_df[best["output_type"]].values
-            y = score
-            ax.scatter(x, y, s=10, alpha=0.5)
-            ax.set_xlabel(f"Predicted {best['output_type']} (zero-shot, pooled)")
+            # Plot exactly what the correlations were computed on.
+            x = out_df[best["output_type"]].values.astype(float)
+            if args.log_transform:
+                x = np.log1p(x)
+            valid = ~(np.isnan(x) | np.isnan(score))
+            ax.scatter(x[valid], score[valid], s=10, alpha=0.5)
+            transform = "log1p, " if args.log_transform else ""
+            ax.set_xlabel(
+                f"Predicted {best['output_type']} ({transform}zero-shot, pooled)"
+            )
             ax.set_ylabel(args.score_col)
             ax.set_title(
                 f"Pearson r={best['pearson_r']:.3f}, "
                 f"Spearman rho={best['spearman_rho']:.3f}"
             )
             fig.tight_layout()
-            plot_path = out_dir / f"best_{best['output_type']}_scatter.png"
+            plot_path = out_dir / f"best_{best['output_type']}_scatter_{tag}.png"
             fig.savefig(plot_path, dpi=150)
             print(f"Saved scatter plot to {plot_path}")
         except ImportError:
