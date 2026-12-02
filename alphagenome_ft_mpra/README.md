@@ -9,4 +9,5 @@ Core utilities and classes for AlphaGenome MPRA finetuning.
 * **`training.py`** - Training loop functions (train, validate). Stage 1 uses `alphagenome_ft.optimizer_utils.create_optimizer` with heads-only masking when `freeze_except_head` was called on the model (see `alphagenome-ft` README / `docs/finetune_head_only.md`).
 * **`enf_utils.py`** - Utilities for fine-tuning Enformer model for MPRA activity prediction.
 * **`seq_loader.py`** - Sequence loader for extracting DNA sequences from reference genomes (hg19/hg38).
+* **`model_utils.py`** - Base AlphaGenome loading (`load_model`: Kaggle, Hugging Face, or an offline `local` checkpoint directory) and `offline_organism_settings()`, which disables every network-backed organism field so loading works on nodes without internet.
 * **`__init__.py`** - Package initialization and exports.
