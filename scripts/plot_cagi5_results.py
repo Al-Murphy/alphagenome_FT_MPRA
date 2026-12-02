@@ -644,7 +644,9 @@ def plot_augmentation_comparison(non_aug_dat_long, aug_dat_long, pal, figsize=(1
         ag_mpra_data = data_subset[data_subset['base_model'] == 'AG MPRA (Fine-tuned)']
         if len(ag_mpra_data) == 0:
             ag_mpra_data = data_subset[data_subset['base_model'] == 'AG MPRA (Probing)']
-        n_total = ag_mpra_data['n'].sum() if len(ag_mpra_data) > 0 else 0
+        # ag_mpra_data holds one row per (element, augmentation) here, so the SNP
+        # count must be deduplicated by element or it comes out doubled.
+        n_total = ag_mpra_data.drop_duplicates('element')['n'].sum() if len(ag_mpra_data) > 0 else 0
         n_elements = len(ag_mpra_data['element'].unique()) if len(ag_mpra_data) > 0 else 0
         title_parts = [f'{snp_type}', f'N={n_total} SNPs, {n_elements} regulatory elements']
         
@@ -819,7 +821,9 @@ def plot_augmentation_comparison_by_cell(non_aug_dat_long, aug_dat_long, pal, fi
         ag_mpra_data = data_subset[data_subset['base_model'] == 'AG MPRA (Fine-tuned)']
         if len(ag_mpra_data) == 0:
             ag_mpra_data = data_subset[data_subset['base_model'] == 'AG MPRA (Probing)']
-        n_total = ag_mpra_data['n'].sum() if len(ag_mpra_data) > 0 else 0
+        # Same as plot_augmentation_comparison: one row per (element, augmentation),
+        # so deduplicate by element before summing the SNP count.
+        n_total = ag_mpra_data.drop_duplicates('element')['n'].sum() if len(ag_mpra_data) > 0 else 0
         n_elements = len(ag_mpra_data['element'].unique()) if len(ag_mpra_data) > 0 else 0
         title_parts = [f'{snp_type}', f'N={n_total} SNPs, {n_elements} regulatory elements']
         
