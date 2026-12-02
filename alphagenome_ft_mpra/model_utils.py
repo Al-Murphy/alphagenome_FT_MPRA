@@ -42,10 +42,10 @@ def load_model(
 
     If `source == 'local'`, loads directly from `local_checkpoint_dir` via
     `dna_model.create(...)`, bypassing kagglehub/huggingface_hub entirely --
-    no login, no network access needed. Use `download_alphagenome_weights.py`
-    once (on a machine with internet access) to produce that directory, then
-    copy it to wherever you're running this (e.g. an HPC compute node with no
-    outbound internet).
+    no login, no network access needed. Download the base weights once on a
+    machine with internet access (they are access-gated; see
+    docs/model_weights.md), then copy the checkpoint directory to wherever
+    you're running this (e.g. an HPC compute node with no outbound internet).
     """
     import jax
 
