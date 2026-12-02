@@ -103,7 +103,7 @@ def test_predict_sequence_matches_predict_onehot_across_modes(oracle_and_model):
     ], axis=0)
 
     for mode in ("core", "flanked", "full"):
-        from_seq = oracle.predict_sequence(seqs, mode=mode, batch_size=1)
+        from_seq = oracle.predict_sequences(seqs, mode=mode, batch_size=1)
         from_onehot = oracle.predict(payload_onehot, mode=mode, batch_size=1)
         np.testing.assert_allclose(from_seq, from_onehot)
 
@@ -158,7 +158,7 @@ def test_validation_errors(oracle_and_model):
     with pytest.raises(TypeError, match="NumPy or JAX array"):
         oracle.predict([np.zeros((3, 4), dtype=np.float32)])
     with pytest.raises(TypeError, match="to be str"):
-        oracle.predict_sequence([123])  # type: ignore[list-item]
+        oracle.predict_sequences([123])  # type: ignore[list-item]
 
 
 def test_pooling_regression_modes():

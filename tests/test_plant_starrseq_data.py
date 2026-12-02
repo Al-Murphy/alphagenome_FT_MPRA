@@ -188,7 +188,7 @@ def test_promoter_only_and_enhancer_share_the_same_table():
 
 
 def test_torch_dataset_round_trip():
-    pytest.importorskip("torch")
+    pytest.importorskip("torch.nn")  # see note in test_episomal_data.py
     from alphagenome_ft_mpra.plant_torch import (
         PlantStarrSeqTorchDataset, make_onehot_collate_fn,
     )

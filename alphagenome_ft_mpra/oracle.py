@@ -89,7 +89,7 @@ class MPRAOracle:
         if not isinstance(onehot, (np.ndarray, jnp.ndarray)):
             raise TypeError(
                 "predict() expects a NumPy or JAX array. "
-                "Use predict_sequence() for strings."
+                "Use predict_sequences() for strings."
             )
 
         arr = np.asarray(onehot, dtype=np.float32)

@@ -9,7 +9,6 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from alphagenome_ft_mpra.enf_utils import EpisomalMPRADatasetPyTorch
 from alphagenome_ft_mpra.episomal_utils import (
     DATA_FILENAME,
     SEQUENCE_LENGTH,
@@ -22,6 +21,26 @@ from alphagenome_ft_mpra.episomal_utils import (
     get_episomal_test_sets,
     pad_n_bases,
 )
+
+
+def _require_torch_dataset():
+    """Import the torch-backed dataset, skipping if torch is unavailable.
+
+    torch is an optional dependency here -- the Enformer paths run in a
+    separate environment -- so this import must not break collection for the
+    eleven tests in this module that never touch it.
+
+    Skip on ``torch.nn`` rather than ``torch``: a half-finished torch
+    uninstall leaves an ``__init__.py``-less directory in site-packages, which
+    Python then treats as a namespace package. ``import torch`` succeeds
+    against it and returns an empty module, so ``importorskip("torch")``
+    would not fire and the failure would surface later as a confusing
+    ``cannot import name 'nn' from 'torch' (unknown location)``.
+    """
+    pytest.importorskip("torch.nn")
+    from alphagenome_ft_mpra.enf_utils import EpisomalMPRADatasetPyTorch
+
+    return EpisomalMPRADatasetPyTorch
 
 
 def _write_synthetic_gosai(tmp: str, n_per_chrom: int = 10, seed: int = 0) -> str:
@@ -156,6 +175,7 @@ def test_pad_n_bases_full_total_for_odd_padding():
             os.path.join(tmp, DATA_FILENAME), sep="\t", index=False,
         )
 
+        EpisomalMPRADatasetPyTorch = _require_torch_dataset()
         for pad in (0, 80, 81, 82):
             ds = EpisomalMPRADatasetPyTorch(
                 path_to_data=tmp,
@@ -208,6 +228,7 @@ def test_chr_column_takes_precedence_over_ids():
 def test_pytorch_dataset_round_trip():
     with tempfile.TemporaryDirectory() as tmp:
         _write_synthetic_gosai(tmp, n_per_chrom=10)
+        EpisomalMPRADatasetPyTorch = _require_torch_dataset()
         ds = EpisomalMPRADatasetPyTorch(
             path_to_data=tmp,
             cell_type="K562",
