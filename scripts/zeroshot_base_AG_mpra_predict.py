@@ -96,7 +96,9 @@ Files in --output_dir are named after the run settings (model version,
 pooling/window, length, ontology, output types, augmentation), e.g.
 predictions_<tag>.csv, metrics_summary_<tag>.csv and run_config_<tag>.json,
 so runs with different settings do not overwrite each other. Pass
---run_name to choose the tag yourself.
+--run_name to choose the tag yourself. Very long tags (many --output_types
+and --ontology_curie values) are truncated and hashed so the filename stays
+within the filesystem limit.
 
 NOTE ON MODEL VERSION (data leakage)
 -------------------------------------
@@ -592,6 +594,15 @@ def assemble_constructs(
 DEFAULT_CONSTRUCT_TEMPLATE = "{left_adapter}{insert}{right_adapter}{promoter}{barcode}"
 MIN_SERVED_LENGTH = 16384
 
+# Longest run tag we will put in a filename. The tag is only part of the name:
+# the longest thing wrapped around it is the scatter plot's
+# "best_<output_type>_scatter_" + ".png", so this leaves headroom under the
+# usual 255-byte NAME_MAX. Longer tags are truncated and hashed by `run_tag`;
+# without that, a run with many --output_types and --ontology_curie values
+# raises "File name too long" only when writing results, after the model has
+# already run.
+MAX_TAG_LENGTH = 180
+
 
 def run_tag(args: argparse.Namespace) -> str:
     """A filename-safe tag describing the run settings.
@@ -634,7 +645,14 @@ def run_tag(args: argparse.Namespace) -> str:
             parts.append("nolog")
         if args.max_sequences is not None:
             parts.append(f"n{args.max_sequences}")
-    return re.sub(r"[^A-Za-z0-9._+-]", "-", "_".join(parts))
+    tag = re.sub(r"[^A-Za-z0-9._+-]", "-", "_".join(parts))
+    if len(tag) > MAX_TAG_LENGTH:
+        # Keep the readable head, and make the truncated tail collision-safe by
+        # hashing the full tag -- two runs differing only past the cut still get
+        # different filenames.
+        digest = hashlib.sha1(tag.encode()).hexdigest()[:8]
+        tag = f"{tag[: MAX_TAG_LENGTH - len(digest) - 1]}-{digest}"
+    return tag
 
 
 # ---------------------------------------------------------------------------
@@ -839,7 +857,8 @@ def main() -> None:
         type=str,
         default=None,
         help="Tag for the output file names. Default: built from the run"
-        " settings, so different runs don't overwrite each other.",
+        " settings, so different runs don't overwrite each other."
+        " Long tags are truncated and hashed to keep filenames valid.",
     )
     parser.add_argument(
         "--save_plot",

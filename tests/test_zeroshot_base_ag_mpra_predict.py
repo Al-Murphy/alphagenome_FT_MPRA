@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import sys
 from pathlib import Path
@@ -391,3 +392,114 @@ def test_save_plot_uses_log1p_values(monkeypatch, tmp_path):
                          ["--output_types", "DNASE", "--save_plot"])
     np.testing.assert_allclose(seen["x"], np.log1p(preds["DNASE"].values), rtol=1e-6)
     assert list((tmp_path / "out").glob("best_DNASE_scatter_*.png"))
+
+
+# ---- the construct must agree with alphagenome_ft_mpra.data --------------------
+#
+# The usage examples in this script's docstring are the only place that tells a
+# user which fixed tail to append to a lentiMPRA insert. They once named the
+# pre-correction tail (the reverse primer copied without reverse-complementing
+# it), which scores ~0.02 Pearson worse because it is not the sequence the
+# reporter presents. These tests pin the script to the constants in
+# alphagenome_ft_mpra.data so the two cannot drift apart again.
+
+
+def test_default_template_puts_promoter_directly_after_insert():
+    """Why `--promoter LENTIMPRA_SUFFIX` alone is the correct invocation."""
+    built = zs.build_construct(
+        "ACGT", left_adapter=None, right_adapter=None, promoter="TAIL",
+        barcode=None, template=zs.DEFAULT_CONSTRUCT_TEMPLATE)
+    assert built == "ACGTTAIL"
+
+
+def test_documented_lentimpra_invocation_reproduces_the_data_module_construct():
+    from alphagenome_ft_mpra.data import LENTIMPRA_SUFFIX
+
+    insert = "AC" * 115  # the 230 bp assayed element, as in the `seq` column
+    built = zs.build_construct(
+        insert, left_adapter=None, right_adapter=None,
+        promoter=LENTIMPRA_SUFFIX, barcode=None,
+        template=zs.DEFAULT_CONSTRUCT_TEMPLATE)
+    # LentiMPRADataset appends `promoter_seq` + `rand_barcode` == suffix + "".
+    assert built == insert + LENTIMPRA_SUFFIX
+    assert len(built) == 281  # 230 + 51, the model input the dataset builds
+
+
+def test_built_construct_is_not_the_legacy_tail():
+    from alphagenome_ft_mpra.data import LENTIMPRA_SUFFIX, LENTIMPRA_SUFFIX_LEGACY
+
+    assert LENTIMPRA_SUFFIX != LENTIMPRA_SUFFIX_LEGACY  # guard: not vacuous
+    built = zs.build_construct(
+        "ACGT", left_adapter=None, right_adapter=None,
+        promoter=LENTIMPRA_SUFFIX, barcode=None,
+        template=zs.DEFAULT_CONSTRUCT_TEMPLATE)
+    assert not built.endswith(LENTIMPRA_SUFFIX_LEGACY)
+
+
+def test_usage_examples_never_hand_out_the_legacy_construct():
+    """The actual regression: the docstring used to paste the legacy tail as
+    --promoter plus --barcode, which never appear concatenated, so check the
+    two halves separately as well as the whole."""
+    from alphagenome_ft_mpra.data import LENTIMPRA_SUFFIX_LEGACY
+
+    source = SCRIPT.read_text()
+    promoter_half, barcode_half = LENTIMPRA_SUFFIX_LEGACY[:36], LENTIMPRA_SUFFIX_LEGACY[36:]
+    assert LENTIMPRA_SUFFIX_LEGACY not in source
+    assert promoter_half not in source
+    assert barcode_half not in source
+    # Referenced by name instead, so it tracks the constant.
+    assert "LENTIMPRA_SUFFIX" in source
+
+
+# ---- run_tag must not build filenames the filesystem rejects ------------------
+
+
+def _busy_args(**over):
+    """Settings whose tag is long: many output types and many ontology terms."""
+    base = dict(
+        run_name=None,
+        input="K562_lentiMPRA_test_set_designed_and_genomic.tsv",
+        source="kaggle", model_version="all_folds_pretrained",
+        organism="HOMO_SAPIENS",
+        output_types=["CAGE", "RNA_SEQ", "DNASE", "ATAC", "PROCAP"],
+        ontology_curie=["EFO:0002067", "EFO:0001187", "EFO:0002784",
+                        "CL:0000057", "UBERON:0002107"],
+        pooling="center_window", center_window_bp=501,
+        standardize_length=16384,
+        left_adapter=None, right_adapter=None, promoter=None, barcode=None,
+        construct_template=zs.DEFAULT_CONSTRUCT_TEMPLATE,
+        reverse_complement_avg=True, use_position_shift=True,
+        max_shift=20, n_shift_samples=3, random_seed=42,
+        log_transform=False, max_sequences=None,
+    )
+    base.update(over)
+    return argparse.Namespace(**base)
+
+
+def test_run_tag_stays_within_the_filename_limit():
+    tag = zs.run_tag(_busy_args(promoter="GGGG", max_sequences=5000))
+    assert len(tag) <= zs.MAX_TAG_LENGTH
+    # The longest name the script builds around a tag.
+    longest = f"best_RNA_SEQ_scatter_{tag}.png"
+    assert len(longest.encode()) <= 255
+
+
+def test_truncated_tags_stay_unique():
+    a = zs.run_tag(_busy_args(promoter="GGGG"))
+    b = zs.run_tag(_busy_args(promoter="CCCC"))
+    assert len(a) == len(b) == zs.MAX_TAG_LENGTH  # both were truncated
+    assert a != b  # the hash covers the part that was cut off
+
+
+def test_short_tags_are_left_unchanged():
+    assert zs.run_tag(_busy_args(run_name="small")) == "small"
+
+
+def test_long_run_name_still_writes_readable_files(monkeypatch, tmp_path):
+    preds, _ = _run_main(monkeypatch, tmp_path, _DummyModel(),
+                         ["--output_types", "DNASE", "--run_name", "x" * 400])
+    out = tmp_path / "out"
+    for pattern in ("predictions_*.csv", "metrics_summary_*.csv", "run_config_*.json"):
+        (written,) = out.glob(pattern)
+        assert len(written.name.encode()) <= 255
+    assert len(preds) == 2
