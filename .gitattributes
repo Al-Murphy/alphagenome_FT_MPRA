@@ -1,0 +1,13 @@
+# Python sources are stored and checked out with LF on every platform.
+#
+# Two files (alphagenome_ft_mpra/model_utils.py and
+# scripts/zeroshot_base_AG_mpra_predict.py) arrived with CRLF and are
+# converted in the same commit that adds this file. Without that, editing
+# either one with a tool that normalises line endings turns a few-line change
+# into a whole-file diff.
+#
+# Deliberately not covered: configs/mpra_*_random_init.json and
+# results/jores_multicondition/reference/evolution_trajectory_measured.csv are
+# also CRLF, but they are config and reference data tied to published numbers,
+# so leave them byte-for-byte as they are.
+*.py text eol=lf
